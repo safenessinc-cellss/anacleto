@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { addDoc, collection, doc, getDoc, getDocs, limit, onSnapshot, orderBy, query, serverTimestamp, startAfter, updateDoc } from "firebase/firestore";
-import { Sparkles, Trash2, Save, FileText, Loader2 } from "lucide-react";
-import { auth, db } from "../../firebase";
+import { Sparkles, Trash2, Save, FileText, Loader2, UploadCloud, ScanLine, X } from "lucide-react";
+import { auth, db, storage } from "../../firebase";
+import { getDownloadURL, ref as storageRef, uploadBytes } from "firebase/storage";
 import { useToast } from "../ToastContext";
 
 type Item = { id: string; description: string; quantity: number; unitPrice: number; sku?: string; catalogItemId?: string; supplier?: string; category?: string; priceSource?: string; notes?: string };
-type Saved = { id: string; clientName: string; request?: string; language?: string; productType?: string; items: Item[]; subtotal?: number; laborPercent?: number; laborAmount?: number; total: number; status: string; pendingQuestions?: string[]; visitRequired?: boolean; visitReason?: string; notes?: string };
+type TechnicalDrawingAttachment = { name: string; url: string; path: string; mimeType: string; size: number; extractedSummary?: string; extractedText?: string };
+type Saved = { id: string; clientName: string; request?: string; language?: string; productType?: string; items: Item[]; subtotal?: number; laborPercent?: number; laborAmount?: number; total: number; status: string; pendingQuestions?: string[]; visitRequired?: boolean; visitReason?: string; notes?: string; technicalDrawing?: TechnicalDrawingAttachment };
 
 const PRODUCT_TYPE_GROUPS = [
   { label: "Janelas", options: ["Janela de correr", "Janela de abrir", "Janela basculante", "Janela maxim-ar", "Janela guilhotina", "Janela pivotante", "Janela fixa", "Janela camarão", "Janela integrada com persiana"] },
@@ -38,6 +40,9 @@ export default function SmartBudgetModule({ initialBudgetId, hideHistory = false
   const [error, setError] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [laborPercent, setLaborPercent] = useState(100);
+  const [technicalDrawing, setTechnicalDrawing] = useState<TechnicalDrawingAttachment | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const [attachmentStatus, setAttachmentStatus] = useState("");
 
   useEffect(() => {
     if (hideHistory) return;
@@ -74,6 +79,7 @@ export default function SmartBudgetModule({ initialBudgetId, hideHistory = false
       setVisitRequired(data.visitRequired === true || data.requiresTechnicalVisit === true);
       setVisitReason(String(data.visitReason || ""));
       setAiNotes(String(data.notes || ""));
+      setTechnicalDrawing(data.technicalDrawing || null);
       setLaborPercent(Number.isFinite(Number(data.laborPercent ?? data.labor?.percentage)) ? Number(data.laborPercent ?? data.labor?.percentage) : 100);
       setEditingId(snap.id);
       setError("");
@@ -126,16 +132,67 @@ export default function SmartBudgetModule({ initialBudgetId, hideHistory = false
       setError(message);
     } finally { setBusy(false); }
   };
+  const attachTechnicalDrawing = async (file?: File) => {
+    if (!file || attachmentBusy) return;
+    const allowed = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
+    if (!allowed.includes(file.type)) { setError("Formato no compatible. Usa PDF, JPG, PNG o WEBP."); return; }
+    if (file.size > 10 * 1024 * 1024) { setError("El dibujo técnico no puede superar 10 MB."); return; }
+    const user = auth.currentUser;
+    if (!user) { setError("Inicia sesión para adjuntar el dibujo técnico."); return; }
+    setAttachmentBusy(true); setError(""); setAttachmentStatus("Subiendo dibujo técnico...");
+    try {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120);
+      const path = `smart-budgets/${user.uid}/${crypto.randomUUID()}-${safeName}`;
+      const objectRef = storageRef(storage, path);
+      await uploadBytes(objectRef, file, { contentType: file.type });
+      const url = await getDownloadURL(objectRef);
+      const attachment: TechnicalDrawingAttachment = { name: file.name, url, path, mimeType: file.type, size: file.size };
+      setTechnicalDrawing(attachment);
+      setAttachmentStatus("Anexo guardado. Leyendo medidas y especificaciones...");
+      try {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length)));
+        }
+        const response = await fetch("/api/ai/technical-drawing-extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + await user.getIdToken() },
+          body: JSON.stringify({ data: btoa(binary), mimeType: file.type, fileName: file.name }),
+          signal: AbortSignal.timeout(50_000),
+        });
+        const extracted = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(extracted?.error || "No se pudo leer el dibujo.");
+        const summary = [extracted?.summary, extracted?.extractedText, ...(Array.isArray(extracted?.dimensions) ? extracted.dimensions.map((d: any) => `${d.element || "Elemento"}: altura ${d.height || "pendiente"} × ancho ${d.width || "pendiente"} ${d.unit || ""}; cantidad ${d.quantity ?? "pendiente"}`) : []), ...(Array.isArray(extracted?.materials) ? ["Materiales visibles: " + extracted.materials.join(", ")] : []), ...(Array.isArray(extracted?.components) ? ["Componentes visibles: " + extracted.components.join(", ")] : [])].filter(Boolean).join("\\n");
+        if (summary) {
+          setRequest(current => [current.trim(), "Datos leídos del dibujo técnico (verificar antes de cotizar):", summary].filter(Boolean).join("\\n\\n"));
+          setTechnicalDrawing(current => current ? { ...current, extractedSummary: String(extracted?.summary || ""), extractedText: summary } : current);
+        }
+        const questions = Array.isArray(extracted?.pendingQuestions) ? extracted.pendingQuestions.map((q: any) => String(q)) : [];
+        if (questions.length) setPendingQuestions(current => [...new Set([...current, ...questions])]);
+        setAttachmentStatus("Dibujo adjuntado y leído. Verifica las medidas antes de generar el presupuesto.");
+        showToast("Dibujo técnico adjuntado y analizado. Confirma las medidas antes de cotizar.", "success");
+      } catch (scanError: any) {
+        setAttachmentStatus("Dibujo adjuntado; lectura automática no disponible. Puedes continuar con la revisión manual.");
+        showToast("El archivo quedó adjuntado; no fue posible extraer sus datos automáticamente.", "warning");
+      }
+    } catch (uploadError: any) {
+      setAttachmentStatus("");
+      setError(uploadError instanceof Error ? uploadError.message : "No se pudo adjuntar el dibujo técnico.");
+    } finally { setAttachmentBusy(false); }
+  };
   const save = async () => {
     if (!items.length && !pendingQuestions.length && !visitRequired) { setError("Não há itens nem pendências para salvar."); return; }
     setSaving(true);
     try {
       const user = auth.currentUser;
       if (!user) throw Error("Sessão expirada.");
-      const payload = { clientName: client.trim() || "Cliente não informado", request, language, productType, items, pendingQuestions, visitRequired, requiresTechnicalVisit: visitRequired, visitReason, notes: aiNotes, confirmedSubtotal, estimatedSubtotal, subtotal, laborPercent, laborAmount, labor: { description: "Mão de obra", percentage: laborPercent, basis: "materials", amount: laborAmount, priceSource: "estimated" }, total, preliminaryTotal: total, currency: "BRL", status: "draft", workflow: "smart_ai", updatedAt: serverTimestamp() };
+      const payload = { clientName: client.trim() || "Cliente não informado", request, language, productType, items, pendingQuestions, visitRequired, requiresTechnicalVisit: visitRequired, visitReason, notes: aiNotes, technicalDrawing, confirmedSubtotal, estimatedSubtotal, subtotal, laborPercent, laborAmount, labor: { description: "Mão de obra", percentage: laborPercent, basis: "materials", amount: laborAmount, priceSource: "estimated" }, total, preliminaryTotal: total, currency: "BRL", status: "draft", workflow: "smart_ai", updatedAt: serverTimestamp() };
       if (editingId) await updateDoc(doc(db, "smart_budgets", editingId), payload);
       else await addDoc(collection(db, "smart_budgets"), { ...payload, createdBy: user.uid, createdAt: serverTimestamp() });
-      setEditingId(null); setItems([]); setPendingQuestions([]); setVisitRequired(false); setVisitReason(""); setAiNotes(""); setRequest(""); setClient(""); setLaborPercent(100);
+      setEditingId(null); setItems([]); setPendingQuestions([]); setVisitRequired(false); setVisitReason(""); setAiNotes(""); setTechnicalDrawing(null); setAttachmentStatus(""); setRequest(""); setClient(""); setLaborPercent(100);
       showToast(editingId ? "Orçamento inteligente atualizado." : "Orçamento inteligente salvo.", "success");
     } catch (e) { setError(e instanceof Error ? e.message : "Falha ao salvar."); }
     finally { setSaving(false); }
@@ -167,7 +224,8 @@ export default function SmartBudgetModule({ initialBudgetId, hideHistory = false
 
   return <main className="mx-auto max-w-6xl space-y-6">
     <header className="rounded-2xl border bg-white p-6 shadow-sm dark:bg-slate-900"><div className="flex items-center gap-3"><Sparkles className="h-7 w-7 text-violet-700"/><div><h1 className="text-xl font-bold">Orçamento Inteligente</h1><p className="text-sm text-slate-500">Descreva o pedido; revise os componentes e os preços sugeridos antes de enviar.</p></div></div></header>
-    <section className="space-y-4 rounded-2xl border bg-white p-5 dark:bg-slate-900"><div className="flex items-center justify-between"><h2 className="font-bold">Solicitação do cliente</h2>{editingId && <span className="text-xs font-semibold text-blue-700">Editando orçamento salvo</span>}</div><div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Cliente<input value={client} onChange={(e)=>setClient(e.target.value)} className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950" placeholder="Nome do cliente"/></label><label className="text-sm">Idioma<select value={language} onChange={(e)=>setLanguage(e.target.value)} className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"><option value="pt">Português</option><option value="es">Español</option><option value="en">English</option></select></label></div><label className="block text-sm">Tipo de produto a fabricar<select value={productType} onChange={(e)=>setProductType(e.target.value)} className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"><option>Outro / sob medida</option>{PRODUCT_TYPE_GROUPS.map((group)=><optgroup key={group.label} label={group.label}>{group.options.map((option)=><option key={option}>{option}</option>)}</optgroup>)}</select><span className="mt-1 block text-xs text-slate-500">Escolha a tipologia principal. Para pedidos com vários produtos, detalhe cada um na descrição.</span></label><label className="block text-sm">Detalhes do pedido<textarea rows={6} value={request} onChange={(e)=>setRequest(e.target.value)} className="mt-1 w-full rounded-lg border p-3 dark:bg-slate-950" placeholder="Descreva medidas, materiais, acabamento, quantidades e serviços solicitados."/></label><button onClick={generate} disabled={busy} className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2.5 font-bold text-white disabled:opacity-50">{busy?<Loader2 className="h-4 w-4 animate-spin"/>:<Sparkles className="h-4 w-4"/>}{busy?"Gerando...":"Gerar rascunho com IA"}</button><p className="text-xs text-slate-500">Os preços confirmados vêm do catálogo validado. Itens sem correspondência ou preço permanecem pendentes.</p>{error&&<p role="alert" className="text-sm text-rose-600">{error}</p>}</section>
+    <section className="space-y-4 rounded-2xl border bg-white p-5 dark:bg-slate-900"><div className="flex items-center justify-between"><h2 className="font-bold">Solicitação do cliente</h2>{editingId && <span className="text-xs font-semibold text-blue-700">Editando orçamento salvo</span>}</div><div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Cliente<input value={client} onChange={(e)=>setClient(e.target.value)} className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950" placeholder="Nome do cliente"/></label><label className="text-sm">Idioma<select value={language} onChange={(e)=>setLanguage(e.target.value)} className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"><option value="pt">Português</option><option value="es">Español</option><option value="en">English</option></select></label></div><label className="block text-sm">Tipo de produto a fabricar<select value={productType} onChange={(e)=>setProductType(e.target.value)} className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"><option>Outro / sob medida</option>{PRODUCT_TYPE_GROUPS.map((group)=><optgroup key={group.label} label={group.label}>{group.options.map((option)=><option key={option}>{option}</option>)}</optgroup>)}</select><span className="mt-1 block text-xs text-slate-500">Escolha a tipologia principal. Para pedidos com vários produtos, detalhe cada um na descrição.</span></label><div className="rounded-xl border border-dashed border-slate-300 p-4 dark:border-slate-700"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-semibold text-sm">Desenho técnico / croqui / projeto</p><p className="text-xs text-slate-500">Anexe um PDF ou imagem gerada por outra IA ou digitalizada. O sistema tenta ler medidas e especificações, sem presumir dados ausentes.</p></div><label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold"><UploadCloud className="h-4 w-4"/>{attachmentBusy ? "Processando..." : "Anexar desenho"}<input type="file" accept="application/pdf,image/jpeg,image/png,image/webp" className="hidden" disabled={attachmentBusy} onChange={(e)=>{void attachTechnicalDrawing(e.target.files?.[0]);e.currentTarget.value="";}}/></label></div>{technicalDrawing&&<div className="mt-3 flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3 text-sm dark:bg-slate-800"><div className="min-w-0"><p className="truncate font-medium">{technicalDrawing.name}</p><a href={technicalDrawing.url} target="_blank" rel="noreferrer" className="text-xs text-blue-700 underline">Abrir anexo técnico</a></div><button type="button" onClick={()=>{setTechnicalDrawing(null);setAttachmentStatus("");}} aria-label="Remover anexo" className="rounded p-2 text-rose-600"><X className="h-4 w-4"/></button></div>}{attachmentStatus&&<p className="mt-2 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300"><ScanLine className="h-4 w-4"/>{attachmentStatus}</p>}</div>
+    <label className="block text-sm">Detalhes do pedido<textarea rows={6} value={request} onChange={(e)=>setRequest(e.target.value)} className="mt-1 w-full rounded-lg border p-3 dark:bg-slate-950" placeholder="Descreva medidas, materiais, acabamento, quantidades e serviços solicitados."/></label><button onClick={generate} disabled={busy} className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2.5 font-bold text-white disabled:opacity-50">{busy?<Loader2 className="h-4 w-4 animate-spin"/>:<Sparkles className="h-4 w-4"/>}{busy?"Gerando...":"Gerar rascunho com IA"}</button><p className="text-xs text-slate-500">Os preços confirmados vêm do catálogo validado. Itens sem correspondência ou preço permanecem pendentes.</p>{error&&<p role="alert" className="text-sm text-rose-600">{error}</p>}</section>
     {(items.length>0 || pendingQuestions.length>0 || visitRequired || aiNotes)&&<section className="space-y-4 rounded-2xl border bg-white p-5 dark:bg-slate-900"><div className="flex justify-between"><h2 className="font-bold">Revisão do rascunho · {items.length} itens</h2><b>{total.toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</b></div>{aiNotes && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700 dark:bg-slate-800 dark:text-slate-200">{aiNotes}</p>}{visitRequired && <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">Visita técnica pendente: {visitReason || "A execução depende de avaliação presencial."}</p>}{pendingQuestions.length>0 && <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><strong>Perguntas pendentes para fechar o orçamento</strong><ul className="mt-2 list-disc space-y-1 pl-5">{pendingQuestions.map((question,index)=><li key={index}>{question}</li>)}</ul></div>}{items.length===0 && <p className="rounded-lg border border-dashed p-3 text-sm text-slate-600">Ainda não há itens definidos com segurança. Este rascunho pode ser salvo, mas não pode ser convertido em proposta comercial até identificar os itens e quantidades.</p>}{items.map((item)=><div key={item.id} className="grid gap-2 border-t pt-3 sm:grid-cols-[1fr_100px_140px_auto]"><label className="text-xs">Descrição<input value={item.description} onChange={(e)=>patch(item.id,{description:e.target.value})} className="mt-1 w-full rounded border p-2 text-sm dark:bg-slate-950"/></label><label className="text-xs">Quantidade<input type="number" min="0" step="0.01" value={item.quantity} onChange={(e)=>patch(item.id,{quantity:Number(e.target.value)})} className="mt-1 w-full rounded border p-2 text-sm dark:bg-slate-950"/></label><label className="text-xs">Preço unitário<input type="number" min="0" step="0.01" value={item.unitPrice} onChange={(e)=>patch(item.id,{unitPrice:Number(e.target.value),priceSource:Number(e.target.value)>0?"manual":"pending",notes:Number(e.target.value)>0?"Preço informado manualmente; requer validação por direção/Financeiro.":"Preço pendente de confirmação."})} className="mt-1 w-full rounded border p-2 text-sm dark:bg-slate-950"/></label><button onClick={()=>setItems((current)=>current.filter((x)=>x.id!==item.id))} aria-label="Remover item" className="self-end rounded border p-2 text-rose-600"><Trash2 className="h-4 w-4"/></button><p className="sm:col-span-4 text-xs text-amber-700">{item.priceSource==="catalog"?"Preço confirmado no catálogo":item.priceSource==="manual"?"Preço informado manualmente":"Preço pendente de confirmação"} {item.notes}</p></div>)}<div className="flex flex-wrap items-end justify-between gap-3 border-t pt-3"><div><label className="block text-xs font-semibold">Mão de obra (% sobre materiais)<input type="number" min="0" max="300" step="1" value={laborPercent} onChange={(e)=>setLaborPercent(Math.max(0,Math.min(300,Number(e.target.value)||0)))} className="mt-1 w-36 rounded border p-2 text-sm dark:bg-slate-950"/></label><p className="mt-1 text-xs text-slate-500">Mão de obra: {laborAmount.toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</p></div><div className="text-right text-sm"><p>Confirmado no catálogo: {confirmedSubtotal.toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</p><p>Estimado / manual: {estimatedSubtotal.toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</p><p>Mão de obra (estimada): {laborAmount.toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</p><p className="mt-1 text-base font-bold">Total preliminar: {total.toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</p>{pendingPriceCount>0&&<p className="mt-1 text-xs text-amber-700">{pendingPriceCount} item(ns) ainda sem preço confirmado; a aprovação final exige validação.</p>}{pendingQuantityCount>0&&<p className="mt-1 text-xs text-amber-700">{pendingQuantityCount} item(ns) com quantidade pendente; não podem seguir para proposta/fabricação.</p>}</div></div><button onClick={save} disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 font-bold text-white"><Save className="h-4 w-4"/>{saving?"Salvando...":editingId?"Atualizar orçamento":"Salvar orçamento inteligente"}</button></section>}
     {!hideHistory&&<section className="rounded-2xl border bg-white p-5 dark:bg-slate-900"><h2 className="mb-3 flex items-center gap-2 font-bold"><FileText className="h-5 w-5"/>Histórico de Orçamentos Inteligentes</h2>{historyHasMore&&<p role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">Há mais orçamentos no histórico. Carregue a próxima página para consultar registros anteriores.</p>}{!history.length?<p className="text-sm text-slate-500">Nenhum orçamento inteligente salvo.</p>:history.map((item)=><div key={item.id} className="flex justify-between gap-3 border-t py-3 text-sm"><div><b>{item.clientName||"Cliente não informado"}</b><p className="text-xs text-slate-500">{item.items?.length||0} itens · {item.status}</p></div><b>{Number(item.total||0).toLocaleString("pt-BR",{style:"currency",currency:"BRL"})}</b></div>)}{historyHasMore&&<button type="button" onClick={loadMoreHistory} disabled={loadingHistoryMore} className="mt-3 rounded-lg border px-4 py-2 text-sm font-semibold disabled:opacity-50">{loadingHistoryMore?"Carregando...":"Carregar mais orçamentos"}</button>}</section>}
   </main>;
