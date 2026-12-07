@@ -475,10 +475,19 @@ app.post("/api/ai/budget-items", requireFirebaseAuth, requireQuoteRole, rateLimi
     if (prompt.length < 5) return res.status(400).json({ error: "Descreva o serviço ou produto para orçar." });
     const requestId = String(req.headers["x-request-id"] || req.headers["x-vercel-id"] || "");
     const catalogStartedAt = Date.now();
-    const fullCatalog = await loadCatalogFromFirestore(req, { cacheTtlMs: 20_000, cacheKey: String(res.locals.firebaseUser?.uid || "") });
+    let fullCatalog: any[] = [];
+    let catalogLoadWarning = "";
+    try {
+      fullCatalog = await loadCatalogFromFirestore(req, { cacheTtlMs: 20_000, cacheKey: String(res.locals.firebaseUser?.uid || "") });
+    } catch (catalogError: any) {
+      // The AI must still interpret the customer's request when the catalog is unavailable.
+      // In that case every price stays pending; catalog access must never block draft generation.
+      catalogLoadWarning = String(catalogError?.message || catalogError).slice(0, 500);
+      console.warn("[BUDGET_ITEMS_AI] catalog_unavailable", { requestId, message: catalogLoadWarning });
+    }
     const catalogLoadMs = Date.now() - catalogStartedAt;
     let catalog = selectRelevantBudgetCatalog(prompt, fullCatalog, 450);
-    console.info("[BUDGET_ITEMS_AI] catalog_loaded", { requestId, catalogLoadMs, totalCatalogRows: fullCatalog.length, selectedCatalogRows: catalog.length });
+    console.info("[BUDGET_ITEMS_AI] catalog_loaded", { requestId, catalogLoadMs, totalCatalogRows: fullCatalog.length, selectedCatalogRows: catalog.length, catalogAvailable: !catalogLoadWarning });
     const generationStartedAt = Date.now();
     const parsed = await generateValidatedJson({
       capability: "budget",
@@ -497,7 +506,15 @@ Preencha pendingQuestions com perguntas curtas e específicas sempre que faltare
       validate: normalizeBudgetAIDraftResponse,
     });
     const catalogRefreshStartedAt = Date.now();
-    catalog = await refreshCatalogMatchesFromFirestore(req, catalog, parsed.items);
+    try {
+      catalog = await refreshCatalogMatchesFromFirestore(req, catalog, parsed.items);
+    } catch (refreshError: any) {
+      // Fail closed for pricing: keep the AI-generated scope, but do not confirm prices
+      // when the latest catalog records could not be revalidated.
+      console.warn("[BUDGET_ITEMS_AI] catalog_refresh_unavailable", { requestId, message: String(refreshError?.message || refreshError).slice(0, 500) });
+      catalog = [];
+      catalogLoadWarning = catalogLoadWarning || "Os preços não puderam ser revalidados no catálogo.";
+    }
     const catalogRefreshMs = Date.now() - catalogRefreshStartedAt;
     console.info("[BUDGET_ITEMS_AI] generation_completed", { requestId, generationMs: Date.now() - generationStartedAt, catalogLoadMs, catalogRefreshMs, totalMs: Date.now() - aiStartedAt, generatedItems: parsed.items.length });
     await recordAIAudit({
@@ -539,7 +556,7 @@ Preencha pendingQuestions com perguntas curtas e específicas sempre que faltare
     });
     return res.json({
       items,
-      notes: String(parsed.notes || ""),
+      notes: [String(parsed.notes || ""), catalogLoadWarning].filter(Boolean).join(" "),
       pendingQuestions: Array.isArray(parsed.pendingQuestions) ? parsed.pendingQuestions : [],
       visitRequired: parsed.visitRequired === true,
       visitReason: String(parsed.visitReason || ""),
@@ -791,7 +808,7 @@ async function extractFinancialDocument(data: string, mimeType: string, fileName
         model,
         contents: [{ role: "user", parts: requestParts }],
         config: {
-          systemInstruction: "Você extrai dados fiscais brasileiros. Use somente o conteúdo visível do documento. Não invente valores, datas, CNPJ ou itens. Retorne somente JSON válido.",
+          systemInstruction: "Você extrai informações de documentos. Use somente o conteúdo visível. Não invente nem complete dados ausentes. Marque campos ilegíveis como pendentes e retorne somente JSON válido.",
           responseMimeType: "application/json",
           temperature: 0.1,
           maxOutputTokens,
@@ -841,6 +858,29 @@ async function extractFinancialDocument(data: string, mimeType: string, fileName
     return parseAIJson(repaired.text || "", validate);
   }
 }
+
+// ============ TECHNICAL DRAWING: OCR / visual extraction for quotes ============
+app.post("/api/ai/technical-drawing-extract", requireFirebaseAuth, requireQuoteRole, rateLimitByUser("budget-items", 12, 60_000), async (req, res) => {
+  try {
+    const { data, mimeType, fileName } = req.body || {};
+    const allowedMimeTypes = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
+    if (typeof data !== "string" || !data || data.length > 14_000_000) return res.status(400).json({ error: "Envie um desenho de até 10 MB." });
+    if (!allowedMimeTypes.includes(mimeType)) return res.status(415).json({ error: "Formato não suportado. Use PDF, JPG, PNG ou WEBP." });
+    const prompt = "Analise este desenho técnico de esquadria, porta, janela, vidro, estrutura ou obra. Extraia somente o que estiver legível no documento. Responda JSON com: summary (resumo fiel), extractedText (texto técnico legível), dimensions (array de objetos {element, height, width, unit, quantity}), materials (array de strings), components (array de strings), pendingQuestions (array de dúvidas causadas por dados ausentes/ilegíveis). Não converta unidades sem informar a conversão; não deduza medidas, quantidades, materiais ou especificações que não estejam indicados. Se um campo não estiver legível, deixe-o vazio ou null e explique em pendingQuestions.";
+    const parsed = await extractFinancialDocument(data, mimeType, String(fileName || "desenho-tecnico"), prompt, 3000);
+    return res.json({
+      summary: String(parsed.summary || "").slice(0, 3000),
+      extractedText: String(parsed.extractedText || "").slice(0, 10000),
+      dimensions: Array.isArray(parsed.dimensions) ? parsed.dimensions.slice(0, 100) : [],
+      materials: Array.isArray(parsed.materials) ? parsed.materials.slice(0, 100).map((x: any) => String(x).slice(0, 300)) : [],
+      components: Array.isArray(parsed.components) ? parsed.components.slice(0, 150).map((x: any) => String(x).slice(0, 300)) : [],
+      pendingQuestions: Array.isArray(parsed.pendingQuestions) ? parsed.pendingQuestions.slice(0, 30).map((x: any) => String(x).slice(0, 500)) : [],
+    });
+  } catch (error: any) {
+    console.error("[TECHNICAL_DRAWING_EXTRACT] failed", { message: String(error?.message || error).slice(0, 1000) });
+    return res.status(Number(error?.statusCode) || 502).json({ error: "Não foi possível ler o desenho técnico. O arquivo continuará disponível como anexo; confira os dados manualmente." });
+  }
+});
 
 // ============ FINANCIAL AI: Extraer datos de boleto ============
 app.post("/api/ai/financial-extract", requireFirebaseAuth, requireFinanceRole, rateLimitByUser("financial-ai", 8, 60_000), async (req, res) => {
