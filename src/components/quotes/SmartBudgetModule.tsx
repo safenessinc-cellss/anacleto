@@ -165,9 +165,9 @@ export default function SmartBudgetModule({ initialBudgetId, hideHistory = false
         });
         const extracted = await response.json().catch(() => null);
         if (!response.ok) throw new Error(extracted?.error || "No se pudo leer el dibujo.");
-        const summary = [extracted?.summary, extracted?.extractedText, ...(Array.isArray(extracted?.dimensions) ? extracted.dimensions.map((d: any) => `${d.element || "Elemento"}: altura ${d.height || "pendiente"} × ancho ${d.width || "pendiente"} ${d.unit || ""}; cantidad ${d.quantity ?? "pendiente"}`) : []), ...(Array.isArray(extracted?.materials) ? ["Materiales visibles: " + extracted.materials.join(", ")] : []), ...(Array.isArray(extracted?.components) ? ["Componentes visibles: " + extracted.components.join(", ")] : [])].filter(Boolean).join("\\n");
+        const summary = [extracted?.summary, extracted?.extractedText, ...(Array.isArray(extracted?.dimensions) ? extracted.dimensions.map((d: any) => `${d.element || "Elemento"}: altura ${d.height || "pendiente"} × ancho ${d.width || "pendiente"} ${d.unit || ""}; cantidad ${d.quantity ?? "pendiente"}`) : []), ...(Array.isArray(extracted?.materials) ? ["Materiales visibles: " + extracted.materials.join(", ")] : []), ...(Array.isArray(extracted?.components) ? ["Componentes visibles: " + extracted.components.join(", ")] : [])].filter(Boolean).join("\n");
         if (summary) {
-          setRequest(current => [current.trim(), "Datos leídos del dibujo técnico (verificar antes de cotizar):", summary].filter(Boolean).join("\\n\\n"));
+          setRequest(current => [current.trim(), "Datos leídos del dibujo técnico (verificar antes de cotizar):", summary].filter(Boolean).join("\n\n"));
           setTechnicalDrawing(current => current ? { ...current, extractedSummary: String(extracted?.summary || ""), extractedText: summary } : current);
         }
         const questions = Array.isArray(extracted?.pendingQuestions) ? extracted.pendingQuestions.map((q: any) => String(q)) : [];
